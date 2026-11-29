@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
@@ -83,6 +84,27 @@ interface TelegramFileInfo {
 	fileName: string;
 	mimeType?: string;
 	isImage: boolean;
+	isAudio?: boolean;
+}
+
+// Transcriber found on PATH: takes an audio file, prints the transcript on stdout.
+// The host supplies it (with its model and language); absent, voice notes stay paths.
+const TRANSCRIBE_COMMAND = "telegram-transcribe";
+const TRANSCRIBE_TIMEOUT_MS = 120_000;
+
+function transcribe(path: string): Promise<string> {
+	return new Promise((resolve, reject) => {
+		execFile(TRANSCRIBE_COMMAND, [path], { timeout: TRANSCRIBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+			if (error) {
+				const detail = (error as NodeJS.ErrnoException).code === "ENOENT" ? `${TRANSCRIBE_COMMAND} not found on PATH` : (String(stderr).trim().split("\n").pop() || error.message);
+				reject(new Error(detail));
+				return;
+			}
+			const text = String(stdout).replace(/\s+/g, " ").trim();
+			if (text.length === 0) reject(new Error("empty transcript"));
+			else resolve(text);
+		});
+	});
 }
 
 interface TelegramMessage {
@@ -120,6 +142,9 @@ interface DownloadedTelegramFile {
 	fileName: string;
 	isImage: boolean;
 	mimeType?: string;
+	// Voice and audio messages: what the transcriber produced, or why it failed.
+	transcript?: string;
+	transcriptError?: string;
 }
 
 interface PendingTelegramTurn {
@@ -597,6 +622,7 @@ export default function (pi: ExtensionAPI) {
 					fileName,
 					mimeType: message.audio.mime_type,
 					isImage: false,
+					isAudio: true,
 				});
 			}
 			if (message.voice) {
@@ -605,6 +631,7 @@ export default function (pi: ExtensionAPI) {
 					fileName: `voice-${message.message_id}${guessExtensionFromMime(message.voice.mime_type, ".ogg")}`,
 					mimeType: message.voice.mime_type,
 					isImage: false,
+					isAudio: true,
 				});
 			}
 			if (message.animation) {
@@ -632,7 +659,16 @@ export default function (pi: ExtensionAPI) {
 		const downloaded: DownloadedTelegramFile[] = [];
 		for (const file of collectTelegramFileInfos(messages)) {
 			const path = await downloadTelegramFile(file.file_id, file.fileName);
-			downloaded.push({ path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType });
+			const entry: DownloadedTelegramFile = { path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType };
+			if (file.isAudio) {
+				// Async child process: pi stays responsive; the poll loop awaits it like the download, keeping turn order.
+				try {
+					entry.transcript = await transcribe(path);
+				} catch (error) {
+					entry.transcriptError = error instanceof Error ? error.message : String(error);
+				}
+			}
+			downloaded.push(entry);
 		}
 		return downloaded;
 	}
@@ -673,8 +709,21 @@ export default function (pi: ExtensionAPI) {
 		pollingPromise = undefined;
 	}
 
+	// One line per voice/audio file: its transcript, or the reason there is none.
+	function transcriptLines(files: DownloadedTelegramFile[]): string {
+		return files
+			.map((file) => {
+				if (file.transcript) return `[vocal transcrit] ${file.transcript}`;
+				if (file.transcriptError) return `[vocal non transcrit: ${file.transcriptError}] ${file.path}`;
+				return "";
+			})
+			.filter((line) => line.length > 0)
+			.join("\n");
+	}
+
 	function formatTelegramHistoryText(rawText: string, files: DownloadedTelegramFile[]): string {
-		let summary = rawText.length > 0 ? rawText : "(no text)";
+		const spoken = transcriptLines(files);
+		let summary = [rawText, spoken].filter((part) => part.length > 0).join("\n") || "(no text)";
 		if (files.length > 0) {
 			summary += `\nAttachments:`;
 			for (const file of files) {
@@ -705,6 +754,10 @@ export default function (pi: ExtensionAPI) {
 
 		if (rawText.length > 0) {
 			prompt += historyTurns.length > 0 ? `\n${rawText}` : ` ${rawText}`;
+		}
+		const spoken = transcriptLines(files);
+		if (spoken.length > 0) {
+			prompt += `\n${spoken}`;
 		}
 		if (files.length > 0) {
 			prompt += `\n\nTelegram attachments were saved locally:`;
