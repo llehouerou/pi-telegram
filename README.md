@@ -131,9 +131,15 @@ That aborts the active pi turn.
 
 If you send more Telegram messages while pi is busy, they are queued and processed in order, also when pi is busy with a turn that did not come from Telegram.
 
+### Nothing lost on a restart
+
+Each received message is written to `~/.pi/agent/telegram-pending.json` before it is confirmed to Telegram, and removed once its turn has ended (or once handled, for commands). Messages still there at the next `/telegram-connect` (queued, or whose turn was interrupted by the stop) are handled again, in order, before new ones. A turn Laurent stops with `stop` is not replayed.
+
 ### Turns that did not come from Telegram
 
 While the bridge is connected and paired, the final reply of any other turn (a sub-agent waking pi up with its result, a prompt typed in the terminal) is also sent to the paired chat, and `telegram_attach` works there too.
+
+A turn whose prompt starts with `[relève]` (the nightly handover) sends nothing: no reply, preview or typing. If pi drains such a prompt into a running turn, what came before it answers that turn and the rest stays silent.
 
 ## Streaming
 

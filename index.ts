@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
 
@@ -184,6 +184,8 @@ interface PendingTelegramTurn {
 	queuedAttachments: QueuedAttachment[];
 	content: Array<TextContent | ImageContent>;
 	historyText: string;
+	messageIds: number[]; // the Telegram messages it answers, finished in the journal when it ends
+	sent?: boolean; // handed to pi; it becomes the active turn at agent_start
 }
 
 type ActiveTelegramTurn = PendingTelegramTurn;
@@ -210,6 +212,8 @@ interface TelegramMediaGroupState {
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "telegram.json");
 const TEMP_DIR = join(homedir(), ".pi", "agent", "tmp", "telegram");
 const TELEGRAM_PREFIX = "[telegram]";
+// A turn whose prompt starts with this (the nightly handover) is not relayed: no reply, preview or typing.
+const SILENT_PREFIX = "[relève]";
 // In voice mode the reply's spoken part comes first; what follows this marker is sent as text, not read aloud.
 const VOICE_MARKER = "[à lire]";
 // The only place the model learns the voice-mode form and its marker.
@@ -342,6 +346,24 @@ async function writeConfig(config: TelegramConfig): Promise<void> {
 	await writeFile(CONFIG_PATH, JSON.stringify(config, null, "\t") + "\n", "utf8");
 }
 
+// Telegram updates received but not finished (their turn has not ended), replayed at the next start.
+// Telegram cannot keep them for us: polling for newer updates confirms every older one.
+const JOURNAL_PATH = join(homedir(), ".pi", "agent", "telegram-pending.json");
+
+async function readJournal(): Promise<TelegramUpdate[]> {
+	try {
+		return JSON.parse(await readFile(JOURNAL_PATH, "utf8")) as TelegramUpdate[];
+	} catch {
+		return [];
+	}
+}
+
+async function writeJournal(journal: TelegramUpdate[]): Promise<void> {
+	await mkdir(join(homedir(), ".pi", "agent"), { recursive: true });
+	await writeFile(`${JOURNAL_PATH}.tmp`, JSON.stringify(journal), "utf8");
+	await rename(`${JOURNAL_PATH}.tmp`, JOURNAL_PATH); // a crash mid-write leaves the previous journal whole
+}
+
 export default function (pi: ExtensionAPI) {
 	let config: TelegramConfig = {};
 	let pollingController: AbortController | undefined;
@@ -350,6 +372,7 @@ export default function (pi: ExtensionAPI) {
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
 	let typingInFlight: Promise<void> | undefined;
+	let silentRun = false; // the current run was started by a SILENT_PREFIX prompt
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
@@ -357,6 +380,27 @@ export default function (pi: ExtensionAPI) {
 	let draftSupport: "unknown" | "supported" | "unsupported" = "unknown";
 	let nextDraftId = 0;
 	const mediaGroups = new Map<string, TelegramMediaGroupState>();
+	let journal: TelegramUpdate[] = [];
+
+	async function finishMessages(messageIds: number[]): Promise<void> {
+		if (messageIds.length === 0) return;
+		journal = journal.filter((update) => !messageIds.includes((update.message ?? update.edited_message)?.message_id ?? -1));
+		await writeJournal(journal);
+	}
+
+	function isInTurn(messageId: number | undefined): boolean {
+		return [activeTelegramTurn, ...queuedTelegramTurns].some((turn) => messageId !== undefined && turn?.messageIds.includes(messageId));
+	}
+
+	// Hands the oldest queued turn to pi, once; it becomes the active turn at agent_start.
+	function sendNextTurn(ctx: ExtensionContext): void {
+		const next = queuedTelegramTurns[0];
+		if (!next || next.sent) return;
+		next.sent = true;
+		startTypingLoop(ctx, next.chatId);
+		updateStatus(ctx);
+		pi.sendUserMessage(next.content, { deliverAs: "followUp" });
+	}
 
 	function allocateDraftId(): number {
 		nextDraftId = nextDraftId >= TELEGRAM_DRAFT_ID_MAX ? 1 : nextDraftId + 1;
@@ -810,10 +854,16 @@ export default function (pi: ExtensionAPI) {
 			queuedAttachments: [],
 			content,
 			historyText: formatTelegramHistoryText(rawText, files),
+			messageIds: [...historyTurns.flatMap((turn) => turn.messageIds), ...messages.map((message) => message.message_id)],
 		};
 	}
 
-	async function dispatchAuthorizedTelegramMessages(messages: TelegramMessage[], ctx: ExtensionContext): Promise<void> {
+	// Messages that start no turn (commands, a failed transcription) are done with once handled.
+	async function dispatchAndFinish(messages: TelegramMessage[], ctx: ExtensionContext): Promise<void> {
+		if (!(await dispatchAuthorizedTelegramMessages(messages, ctx))) await finishMessages(messages.map((message) => message.message_id));
+	}
+
+	async function dispatchAuthorizedTelegramMessages(messages: TelegramMessage[], ctx: ExtensionContext): Promise<PendingTelegramTurn | undefined> {
 		const firstMessage = messages[0];
 		if (!firstMessage) return;
 		const rawText = messages.map((message) => (message.text || message.caption || "").trim()).find((text) => text.length > 0) || "";
@@ -824,6 +874,7 @@ export default function (pi: ExtensionAPI) {
 				if (queuedTelegramTurns.length > 0) {
 					preserveQueuedTurnsAsHistory = true;
 				}
+				if (activeTelegramTurn) await finishMessages(activeTelegramTurn.messageIds); // Laurent dropped it: not replayed
 				currentAbort();
 				updateStatus(ctx);
 				await sendTextReply(firstMessage.chat.id, firstMessage.message_id, "Aborted current turn.");
@@ -926,11 +977,8 @@ export default function (pi: ExtensionAPI) {
 		preserveQueuedTurnsAsHistory = false;
 		const turn = await createTelegramTurn(messages, files, historyTurns);
 		queuedTelegramTurns.push(turn);
-		if (ctx.isIdle()) {
-			startTypingLoop(ctx, turn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(turn.content, { deliverAs: "followUp" });
-		}
+		if (ctx.isIdle()) sendNextTurn(ctx);
+		return turn;
 	}
 
 	async function handleAuthorizedTelegramMessage(message: TelegramMessage, ctx: ExtensionContext): Promise<void> {
@@ -943,18 +991,19 @@ export default function (pi: ExtensionAPI) {
 				const state = mediaGroups.get(key);
 				mediaGroups.delete(key);
 				if (!state) return;
-				void dispatchAuthorizedTelegramMessages(state.messages, ctx);
+				void dispatchAndFinish(state.messages, ctx);
 			}, TELEGRAM_MEDIA_GROUP_DEBOUNCE_MS);
 			mediaGroups.set(key, existing);
 			return;
 		}
 
-		await dispatchAuthorizedTelegramMessages([message], ctx);
+		await dispatchAndFinish([message], ctx);
 	}
 
 	async function handleUpdate(update: TelegramUpdate, ctx: ExtensionContext): Promise<void> {
 		const message = update.message || update.edited_message;
-		if (!message || message.chat.type !== "private" || !message.from || message.from.is_bot) return;
+		if (!message) return;
+		if (message.chat.type !== "private" || !message.from || message.from.is_bot) return finishMessages([message.message_id]);
 
 		if (config.allowedUserId === undefined) {
 			config.allowedUserId = message.from.id;
@@ -965,7 +1014,7 @@ export default function (pi: ExtensionAPI) {
 
 		if (message.from.id !== config.allowedUserId) {
 			await sendTextReply(message.chat.id, message.message_id, "This bot is not authorized for your account.");
-			return;
+			return finishMessages([message.message_id]);
 		}
 
 		await handleAuthorizedTelegramMessage(message, ctx);
@@ -993,6 +1042,17 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 
+		// Received before the last stop but not finished: handled again, in order, before anything new.
+		journal = await readJournal();
+		for (const update of journal) {
+			if (isInTurn((update.message ?? update.edited_message)?.message_id)) continue; // still queued in this process
+			try {
+				await handleUpdate(update, ctx);
+			} catch (error) {
+				updateStatus(ctx, error instanceof Error ? error.message : String(error));
+			}
+		}
+
 		while (!signal.aborted) {
 			try {
 				const updates = await callTelegram<TelegramUpdate[]>(
@@ -1006,9 +1066,15 @@ export default function (pi: ExtensionAPI) {
 					{ signal },
 				);
 				for (const update of updates) {
+					// Journaled before the offset confirms it to Telegram; one already journaled was replayed above.
+					const replayed = journal.some((entry) => entry.update_id === update.update_id);
+					if (!replayed) {
+						journal.push(update);
+						await writeJournal(journal);
+					}
 					config.lastUpdateId = update.update_id;
 					await writeConfig(config);
-					await handleUpdate(update, ctx);
+					if (!replayed) await handleUpdate(update, ctx);
 				}
 			} catch (error) {
 				if (signal.aborted) return;
@@ -1129,6 +1195,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Constant whatever starts the turn, so the prompt cache holds; the origin travels in the message prefix.
 	pi.on("before_agent_start", async (event) => {
+		silentRun = event.messageType === "user" && event.prompt.startsWith(SILENT_PREFIX);
 		return {
 			systemPrompt: event.systemPrompt + SYSTEM_PROMPT_SUFFIX,
 		};
@@ -1139,9 +1206,9 @@ export default function (pi: ExtensionAPI) {
 		if (!activeTelegramTurn) {
 			// A turn not started from Telegram (a sub-agent waking pi up) still answers the paired chat while connected.
 			const nextTurn =
-				queuedTelegramTurns.shift() ??
-				(pollingPromise && config.allowedUserId !== undefined
-					? { chatId: config.allowedUserId, queuedAttachments: [], content: [], historyText: "" }
+				(queuedTelegramTurns[0]?.sent ? queuedTelegramTurns.shift() : undefined) ??
+				(!silentRun && pollingPromise && config.allowedUserId !== undefined
+					? { chatId: config.allowedUserId, queuedAttachments: [], content: [], historyText: "", messageIds: [] }
 					: undefined);
 			if (nextTurn) {
 				activeTelegramTurn = { ...nextTurn };
@@ -1153,6 +1220,19 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_start", async (event, _ctx) => {
+		// pi drains a SILENT_PREFIX prompt queued during a run into that run (no new before_agent_start):
+		// what came before answers the turn, what follows stays silent.
+		const role = (event.message as unknown as { role?: string }).role;
+		if (role === "user" && getMessageText(event.message).startsWith(SILENT_PREFIX)) {
+			silentRun = true;
+			const turn = activeTelegramTurn;
+			if (!turn) return;
+			activeTelegramTurn = undefined;
+			await stopTypingLoop();
+			await sendFinalReply(turn, { text: previewState?.pendingText.trim() || undefined });
+			await finishMessages(turn.messageIds);
+			return;
+		}
 		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
 		if (previewState && (previewState.pendingText.trim().length > 0 || previewState.lastSentText.trim().length > 0)) {
 			await finalizePreview(activeTelegramTurn.chatId);
@@ -1230,6 +1310,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (event, ctx) => {
 		const turn = activeTelegramTurn;
+		silentRun = false;
 		currentAbort = undefined;
 		await stopTypingLoop();
 		activeTelegramTurn = undefined;
@@ -1237,13 +1318,10 @@ export default function (pi: ExtensionAPI) {
 
 		const assistant = extractAssistantText(event.messages);
 		if (turn) await sendFinalReply(turn, assistant);
+		// An aborted turn (pi stopping) stays in the journal and is replayed at the next start.
+		if (turn && assistant.stopReason !== "aborted") await finishMessages(turn.messageIds);
 
 		// Any turn hands the queue on, Telegram or not; an aborted one leaves it to the next message as history.
-		if (assistant.stopReason !== "aborted" && queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
-			const nextTurn = queuedTelegramTurns[0];
-			startTypingLoop(ctx, nextTurn.chatId);
-			updateStatus(ctx);
-			pi.sendUserMessage(nextTurn.content, { deliverAs: "followUp" });
-		}
+		if (assistant.stopReason !== "aborted" && !preserveQueuedTurnsAsHistory) sendNextTurn(ctx);
 	});
 }

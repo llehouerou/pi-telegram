@@ -17,6 +17,7 @@ const { default: telegramBridge } = await import("./index.ts");
 
 const LAURENT = 42; // allowed user; a private chat id equals the user id
 const CONFIG = join(HOME, ".pi", "agent", "telegram.json");
+const JOURNAL = join(HOME, ".pi", "agent", "telegram-pending.json");
 // Order of what the bridge did: Telegram methods called, and "pi" for each message handed to pi.
 const timeline: string[] = [];
 // Calls that leave nothing in the conversation: drafts, typing, file lookups.
@@ -39,8 +40,9 @@ interface Call {
 function fakeTelegram() {
 	const calls: Call[] = [];
 	const log: string[] = []; // every call in order, with chat actions' answers and drafts' text
-	const pending: unknown[] = [];
+	const server: Array<{ update_id: number }> = []; // updates Telegram keeps until a getUpdates offset confirms them
 	let polling = false;
+	let polls = 0; // getUpdates calls that found nothing and wait
 	let wake: (() => void) | undefined;
 	let nextMessageId = 1000;
 	const reply = (result: unknown) => new Response(JSON.stringify({ ok: true, result }));
@@ -57,14 +59,17 @@ function fakeTelegram() {
 			}
 		} else Object.assign(body, JSON.parse(String(init?.body ?? "{}")));
 		if (method === "getUpdates") {
-			while (pending.length === 0) {
+			const offset = body.offset as number | undefined;
+			while (server.length > 0 && offset !== undefined && server[0].update_id < offset) server.shift();
+			while (server.length === 0) {
 				polling = true;
+				polls++;
 				await new Promise<void>((resolve, reject) => {
 					wake = resolve;
 					init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
 				});
 			}
-			return reply(pending.splice(0));
+			return reply(server.slice(0, body.limit as number));
 		}
 		if (method === "deleteWebhook") return reply(true);
 		calls.push({ method, body, file });
@@ -86,13 +91,19 @@ function fakeTelegram() {
 		sent: () => calls.filter((call) => !TRANSIENT.includes(call.method)),
 		texts: () => calls.filter((call) => call.method === "sendMessage").map((call) => call.body.text),
 		// Laurent sends a private message; resolves once the bridge has handled it and polls again.
-		async receive(fields: Record<string, unknown>): Promise<number> {
+		// While no bridge polls (the service is down), Telegram keeps it: pass wait = false.
+		async receive(fields: Record<string, unknown>, wait = true): Promise<number> {
 			const id = ++updateId;
-			pending.push({ update_id: id, message: { message_id: id, chat: { id: LAURENT, type: "private" }, from: { id: LAURENT, is_bot: false, first_name: "Laurent" }, ...fields } });
+			server.push({ update_id: id, message: { message_id: id, chat: { id: LAURENT, type: "private" }, from: { id: LAURENT, is_bot: false, first_name: "Laurent" }, ...fields } } as { update_id: number });
 			polling = false;
 			wake?.();
-			while (!polling) await new Promise((resolve) => setTimeout(resolve, 2));
+			while (wait && !polling) await new Promise((resolve) => setTimeout(resolve, 2));
 			return id;
+		},
+		// Resolves once a (re)started bridge has caught up and polls again.
+		polls: () => polls,
+		async idle(since: number): Promise<void> {
+			while (polls <= since) await new Promise((resolve) => setTimeout(resolve, 2));
 		},
 	};
 }
@@ -131,11 +142,25 @@ function fakePi() {
 			if (trigger) await emit("before_agent_start", { systemPrompt: "BASE", ...trigger });
 			await emit("agent_start");
 		},
+		// An assistant message streamed as pi does: message_start, message_update, message_end.
+		async say(text: string, stopReason = "stop") {
+			const message = { role: "assistant", content: [{ type: "text", text }], stopReason };
+			await emit("message_start", { message });
+			await emit("message_update", { message });
+			await emit("message_end", { message });
+			return message;
+		},
 		async reply(text: string) {
 			const message = { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" };
 			await emit("message_start", { message });
 			await emit("message_end", { message });
 			await emit("agent_end", { messages: [message] });
+		},
+		// pi stopping: the running turn is aborted, then the session shuts down.
+		async stop() {
+			if (busy) await emit("agent_end", { messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
+			busy = false;
+			await emit("session_shutdown");
 		},
 		settle() {
 			busy = false;
@@ -150,12 +175,24 @@ async function bridge(t: TestContext, config: Record<string, unknown> = {}, conn
 	timeline.length = 0;
 	mkdirSync(join(HOME, ".pi", "agent"), { recursive: true });
 	writeFileSync(CONFIG, JSON.stringify({ botToken: "123:TEST", allowedUserId: LAURENT, lastUpdateId: 0, ...config }));
+	rmSync(JOURNAL, { force: true });
 	const telegram = fakeTelegram();
 	const pi = fakePi();
 	await pi.emit("session_start");
 	if (connect) await pi.command("telegram-connect");
 	t.after(() => pi.emit("session_shutdown"));
 	return { telegram, pi };
+}
+
+// The service starting again on the same disk and the same Telegram bot.
+async function restart(t: TestContext, telegram: ReturnType<typeof fakeTelegram>) {
+	const since = telegram.polls();
+	const pi = fakePi();
+	await pi.emit("session_start");
+	await pi.command("telegram-connect");
+	t.after(() => pi.emit("session_shutdown"));
+	await telegram.idle(since);
+	return pi;
 }
 
 test("the system prompt is the same whatever starts the turn", async (t) => {
@@ -242,21 +279,26 @@ test("/voix and /texte switch the reply mode without a turn, confirm it, and sur
 	const { telegram, pi } = await bridge(t);
 	await telegram.receive({ text: "bonjour" });
 	assert.deepEqual(pi.prompts, ["[telegram] bonjour"]);
-	pi.prompts.length = 0;
+	await pi.start(userTurn(pi.prompts[0]));
+	await pi.reply("salut");
+	pi.settle();
 
 	await telegram.receive({ text: "/voix" });
-	assert.deepEqual(pi.prompts, []);
+	assert.deepEqual(pi.prompts, ["[telegram] bonjour"]);
 	assert.equal(telegram.texts().at(-1), "Mode voix : je réponds par des notes vocales.");
-	await pi.emit("session_shutdown");
+	await pi.stop();
 
-	const restarted = await bridge(t, JSON.parse(readFileSync(CONFIG, "utf8")));
-	await restarted.telegram.receive({ text: "bonjour" });
-	assert.match(restarted.pi.prompts[0], /^\[telegram\] .*lue à voix haute.*\[à lire\].* bonjour$/s);
+	const restarted = await restart(t, telegram);
+	await telegram.receive({ text: "bonjour" });
+	assert.match(restarted.prompts[0], /^\[telegram\] .*lue à voix haute.*\[à lire\].* bonjour$/s);
+	await restarted.start(userTurn(restarted.prompts[0]));
+	await restarted.reply("salut");
+	restarted.settle();
 
-	await restarted.telegram.receive({ text: "/texte" });
-	assert.equal(restarted.telegram.texts().at(-1), "Mode texte : je réponds par écrit.");
-	await restarted.telegram.receive({ text: "bonjour" });
-	assert.deepEqual(restarted.pi.prompts, [restarted.pi.prompts[0], "[telegram] bonjour"]);
+	await telegram.receive({ text: "/texte" });
+	assert.equal(telegram.texts().at(-1), "Mode texte : je réponds par écrit.");
+	await telegram.receive({ text: "bonjour" });
+	assert.deepEqual(restarted.prompts, [restarted.prompts[0], "[telegram] bonjour"]);
 });
 
 // Writes what it was asked to say as the "audio", so a test can read back what was spoken.
@@ -360,4 +402,98 @@ test("no typing indicator when no turn runs: /voix, /texte, a failed transcripti
 	await telegram.receive(voiceNote);
 	assert.deepEqual(pi.prompts, []);
 	assert.equal(telegram.log.includes("sendChatAction"), false);
+});
+
+test("messages received, then the service stopped before their turn, are handled once each after the restart, in order", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await pi.start(customTurn("travail rendu")); // pi is busy: both messages wait in the bridge's queue
+	await telegram.receive({ text: "un" });
+	await telegram.receive({ text: "deux" });
+	await pi.stop();
+	await telegram.receive({ text: "trois" }, false); // sent while the service is down
+
+	const restarted = await restart(t, telegram);
+	assert.deepEqual(restarted.prompts, ["[telegram] un"]);
+	for (const answer of ["réponse un", "réponse deux", "réponse trois"]) {
+		await restarted.start(restarted.prompts.length === 1 ? userTurn(restarted.prompts[0]) : undefined);
+		await restarted.reply(answer);
+	}
+	restarted.settle();
+	assert.deepEqual(restarted.prompts, ["[telegram] un", "[telegram] deux", "[telegram] trois"]);
+	await restarted.stop();
+
+	const again = await restart(t, telegram);
+	assert.deepEqual(again.prompts, []);
+});
+
+test("a turn interrupted by the shutdown is replayed at the next start", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await telegram.receive({ text: "question longue" });
+	await pi.start(userTurn(pi.prompts[0]));
+	await pi.stop();
+	assert.deepEqual(telegram.texts(), []);
+
+	const restarted = await restart(t, telegram);
+	assert.deepEqual(restarted.prompts, ["[telegram] question longue"]);
+	await restarted.start(userTurn(restarted.prompts[0]));
+	await restarted.reply("réponse complète");
+	restarted.settle();
+	assert.deepEqual(telegram.texts(), ["réponse complète"]);
+});
+
+test("a handled message or command is never handled again after a restart", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await telegram.receive({ text: "bonjour" });
+	await pi.start(userTurn(pi.prompts[0]));
+	await pi.reply("salut");
+	pi.settle();
+	await telegram.receive({ text: "/voix" });
+	await telegram.receive({ text: "stop" });
+	await pi.stop();
+	const sentBefore = telegram.sent().length;
+
+	const restarted = await restart(t, telegram);
+	assert.deepEqual(restarted.prompts, []);
+	assert.equal(telegram.sent().length, sentBefore);
+});
+
+const RELEVE = "[relève] Écris ta note de relais, commite-la, ne réponds rien d'autre.";
+
+test("a turn whose prompt starts with [relève] sends nothing to Telegram; a message received meanwhile is handled after it", async (t) => {
+	command(t, "telegram-synthesize", SYNTHESIZE);
+	for (const replyMode of ["text", "voice"]) {
+		const { telegram, pi } = await bridge(t, { replyMode });
+		await pi.start(userTurn(RELEVE));
+		await pi.say("J'écris la note.");
+		await telegram.receive({ text: "tu es là ?" });
+		await pi.reply("Note commitée.");
+		assert.deepEqual(telegram.log, ["sendChatAction"], replyMode); // only the queued message's turn, starting
+
+		assert.equal(pi.prompts.length, 1);
+		assert.match(pi.prompts[0], /^\[telegram\] .*tu es là \?$/s);
+		await pi.start();
+		await pi.reply("Oui.");
+		pi.settle();
+		assert.deepEqual(outgoing(telegram).map(([method]) => method), [replyMode === "voice" ? "sendVoice" : "sendMessage"]);
+	}
+});
+
+// pi 1.6.1 (agent-loop.js runLoop) drains a follow-up queued during a run into that same run: the queued
+// user message gets message_start/message_end, the model answers it, and one agent_end closes everything.
+test("a [relève] prompt drained into a running Telegram turn: Laurent gets his answer, the handover stays silent", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await telegram.receive({ text: "question" });
+	await pi.start(userTurn(pi.prompts[0]));
+	const answer = await pi.say("Réponse à Laurent.");
+	const handover = { role: "user", content: [{ type: "text", text: RELEVE }] };
+	await pi.emit("message_start", { message: handover });
+	await pi.emit("message_end", { message: handover });
+	const note = await pi.say("Note commitée.");
+	await pi.emit("agent_end", { messages: [answer, handover, note] });
+	pi.settle();
+	assert.deepEqual(telegram.texts(), ["Réponse à Laurent."]);
+	assertQuietAfterReply(telegram.log);
+
+	await pi.stop();
+	assert.deepEqual((await restart(t, telegram)).prompts, []); // Laurent's message is done with
 });
