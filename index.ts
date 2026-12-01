@@ -349,6 +349,7 @@ export default function (pi: ExtensionAPI) {
 	let queuedTelegramTurns: PendingTelegramTurn[] = [];
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
+	let typingInFlight: Promise<void> | undefined;
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
@@ -451,25 +452,22 @@ export default function (pi: ExtensionAPI) {
 		const targetChatId = chatId ?? activeTelegramTurn?.chatId;
 		if (typingInterval || targetChatId === undefined) return;
 
-		const sendTyping = async (): Promise<void> => {
-			try {
-				await callTelegram("sendChatAction", { chat_id: targetChatId, action: "typing" });
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				updateStatus(ctx, `typing failed: ${message}`);
-			}
+		const sendTyping = (): void => {
+			typingInFlight = callTelegram("sendChatAction", { chat_id: targetChatId, action: "typing" }).then(
+				() => undefined,
+				(error) => updateStatus(ctx, `typing failed: ${error instanceof Error ? error.message : String(error)}`),
+			);
 		};
 
-		void sendTyping();
-		typingInterval = setInterval(() => {
-			void sendTyping();
-		}, 4000);
+		sendTyping();
+		typingInterval = setInterval(sendTyping, 4000);
 	}
 
-	function stopTypingLoop(): void {
-		if (!typingInterval) return;
-		clearInterval(typingInterval);
+	// Waits for a chat action still in flight: reaching Telegram after the reply, it would show typing for ~5 s.
+	async function stopTypingLoop(): Promise<void> {
+		if (typingInterval) clearInterval(typingInterval);
 		typingInterval = undefined;
+		await typingInFlight;
 	}
 
 	function isAssistantMessage(message: AgentMessage): boolean {
@@ -487,21 +485,11 @@ export default function (pi: ExtensionAPI) {
 			.trim();
 	}
 
-	async function clearPreview(chatId: number): Promise<void> {
-		const state = previewState;
-		if (!state) return;
-		if (state.flushTimer) {
-			clearTimeout(state.flushTimer);
-			state.flushTimer = undefined;
-		}
+	// No empty draft to clear it: an empty sendMessageDraft shows a "Thinking..." placeholder.
+	// A draft goes away when the bot sends a message, or by itself after about 30 s.
+	function clearPreview(): void {
+		if (previewState?.flushTimer) clearTimeout(previewState.flushTimer);
 		previewState = undefined;
-		if (state.mode === "draft" && state.draftId !== undefined) {
-			try {
-				await callTelegram("sendMessageDraft", { chat_id: chatId, draft_id: state.draftId, text: "" });
-			} catch {
-				// ignore
-			}
-		}
 	}
 
 	async function flushPreview(chatId: number): Promise<void> {
@@ -551,12 +539,12 @@ export default function (pi: ExtensionAPI) {
 		await flushPreview(chatId);
 		const finalText = (state.pendingText.trim() || state.lastSentText).trim();
 		if (!finalText) {
-			await clearPreview(chatId);
+			clearPreview();
 			return false;
 		}
 		if (state.mode === "draft") {
 			await callTelegram<TelegramSentMessage>("sendMessage", { chat_id: chatId, text: finalText });
-			await clearPreview(chatId);
+			clearPreview();
 			return true;
 		}
 		previewState = undefined;
@@ -740,7 +728,7 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	async function stopPolling(): Promise<void> {
-		stopTypingLoop();
+		await stopTypingLoop();
 		pollingController?.abort();
 		pollingController = undefined;
 		await pollingPromise?.catch(() => undefined);
@@ -1132,9 +1120,7 @@ export default function (pi: ExtensionAPI) {
 			if (state.flushTimer) clearTimeout(state.flushTimer);
 		}
 		mediaGroups.clear();
-		if (activeTelegramTurn) {
-			await clearPreview(activeTelegramTurn.chatId);
-		}
+		clearPreview();
 		activeTelegramTurn = undefined;
 		currentAbort = undefined;
 		preserveQueuedTurnsAsHistory = false;
@@ -1208,11 +1194,11 @@ export default function (pi: ExtensionAPI) {
 
 	async function sendFinalReply(turn: ActiveTelegramTurn, assistant: ReturnType<typeof extractAssistantText>): Promise<void> {
 		if (assistant.stopReason === "aborted") {
-			await clearPreview(turn.chatId);
+			clearPreview();
 			return;
 		}
 		if (assistant.stopReason === "error") {
-			await clearPreview(turn.chatId);
+			clearPreview();
 			await sendTextReply(turn.chatId, turn.replyToMessageId, assistant.errorMessage || "Telegram bridge: pi failed while processing the request.");
 			return;
 		}
@@ -1223,7 +1209,7 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		if (finalText && config.replyMode === "voice") {
-			await clearPreview(turn.chatId);
+			clearPreview();
 			await sendVoiceReply(turn, finalText);
 		} else if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
 			const finalized = await finalizePreview(turn.chatId);
@@ -1231,7 +1217,7 @@ export default function (pi: ExtensionAPI) {
 				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
 			}
 		} else {
-			await clearPreview(turn.chatId);
+			clearPreview();
 			if (finalText) {
 				await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
 			} else if (turn.queuedAttachments.length > 0) {
@@ -1245,7 +1231,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("agent_end", async (event, ctx) => {
 		const turn = activeTelegramTurn;
 		currentAbort = undefined;
-		stopTypingLoop();
+		await stopTypingLoop();
 		activeTelegramTurn = undefined;
 		updateStatus(ctx);
 

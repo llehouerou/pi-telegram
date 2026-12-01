@@ -38,6 +38,7 @@ interface Call {
 
 function fakeTelegram() {
 	const calls: Call[] = [];
+	const log: string[] = []; // every call in order, with chat actions' answers and drafts' text
 	const pending: unknown[] = [];
 	let polling = false;
 	let wake: (() => void) | undefined;
@@ -68,12 +69,19 @@ function fakeTelegram() {
 		if (method === "deleteWebhook") return reply(true);
 		calls.push({ method, body, file });
 		if (!TRANSIENT.includes(method)) timeline.push(method);
+		log.push(method === "sendMessageDraft" ? `sendMessageDraft ${JSON.stringify(body.text)}` : method);
+		if (method === "sendChatAction") {
+			// A chat action takes network time like any call: Telegram may receive it after a later call is made.
+			await new Promise((resolve) => setTimeout(resolve, 300)); // longer than a fake synthesis
+			log.push("sendChatAction answered");
+		}
 		if (method === "getFile") return reply({ file_path: "voice/file_1.oga" });
 		return reply({ message_id: nextMessageId++ });
 	}) as typeof fetch;
 	let updateId = 0;
 	return {
 		calls,
+		log,
 		// Calls that leave something in the conversation.
 		sent: () => calls.filter((call) => !TRANSIENT.includes(call.method)),
 		texts: () => calls.filter((call) => call.method === "sendMessage").map((call) => call.body.text),
@@ -305,4 +313,51 @@ test("when synthesis fails or is missing, the reply goes as text with a warning"
 		["sendMessage", "⚠️ Synthèse vocale indisponible (piper ne répond pas) : réponse en texte.", undefined],
 		["sendMessage", "Il est **midi**.", undefined],
 	]);
+});
+
+const CONVERSATION = ["sendMessage", "sendVoice", "sendDocument", "sendPhoto"];
+
+// Laurent sees the bot as busy only while a turn runs: a chat action or draft (an empty one shows
+// "Thinking...") reaching Telegram after the turn's last message would linger with nothing coming.
+function assertQuietAfterReply(log: string[]): void {
+	const last = log.findLastIndex((step) => CONVERSATION.includes(step));
+	assert.ok(log.slice(0, last).includes("sendChatAction"), "typing shows while the turn runs");
+	assert.deepEqual(log.slice(last + 1).filter((step) => step.startsWith("sendChatAction") || step.startsWith("sendMessageDraft")), []);
+	let actionsInFlight = 0;
+	for (const step of log) {
+		if (step === "sendChatAction") actionsInFlight++;
+		else if (step === "sendChatAction answered") actionsInFlight--;
+		else if (CONVERSATION.includes(step)) assert.equal(actionsInFlight, 0, `${step} left while a chat action was in flight`);
+	}
+}
+
+for (const replyMode of ["text", "voice"]) {
+	test(`${replyMode} mode: nothing shows the bot busy once a Telegram turn has replied`, async (t) => {
+		command(t, "telegram-synthesize", SYNTHESIZE);
+		const { telegram, pi } = await bridge(t, { replyMode });
+		await telegram.receive({ text: "une question" });
+		await pi.start(userTurn(pi.prompts[0]));
+		await pi.reply("Voici la réponse.");
+		pi.settle();
+		assertQuietAfterReply(telegram.log);
+	});
+
+	test(`${replyMode} mode: nothing shows the bot busy once a relayed turn has replied`, async (t) => {
+		command(t, "telegram-synthesize", SYNTHESIZE);
+		const { telegram, pi } = await bridge(t, { replyMode });
+		await pi.start(customTurn("travail rendu"));
+		await pi.reply("Le sous-agent a fini.");
+		pi.settle();
+		assertQuietAfterReply(telegram.log);
+	});
+}
+
+test("no typing indicator when no turn runs: /voix, /texte, a failed transcription", async (t) => {
+	command(t, "telegram-transcribe", `process.exit(1);`);
+	const { telegram, pi } = await bridge(t);
+	await telegram.receive({ text: "/voix" });
+	await telegram.receive({ text: "/texte" });
+	await telegram.receive(voiceNote);
+	assert.deepEqual(pi.prompts, []);
+	assert.equal(telegram.log.includes("sendChatAction"), false);
 });
