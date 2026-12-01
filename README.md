@@ -119,7 +119,11 @@ That aborts the active pi turn.
 
 ### Queue follow-ups
 
-If you send more Telegram messages while pi is busy, they are queued and processed in order.
+If you send more Telegram messages while pi is busy, they are queued and processed in order, also when pi is busy with a turn that did not come from Telegram.
+
+### Turns that did not come from Telegram
+
+While the bridge is connected and paired, the final reply of any other turn (a sub-agent waking pi up with its result, a prompt typed in the terminal) is also sent to the paired chat, and `telegram_attach` works there too.
 
 ## Streaming
 
@@ -133,6 +137,14 @@ It tries Telegram draft streaming first with `sendMessageDraft`. If that is not 
 - Replies are sent as normal Telegram messages, not quote-replies
 - Long replies are split below Telegram's 4096 character limit
 - Outbound files are sent via `telegram_attach`
+
+## Development
+
+```bash
+npm install
+npm test           # bridge tests: fake pi extension API, fake Telegram Bot API
+npm run typecheck
+```
 
 ## License
 

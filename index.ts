@@ -3,10 +3,10 @@ import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { homedir } from "node:os";
 
-import type { ImageContent, TextContent } from "@mariozechner/pi-ai";
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
-import { Type } from "@sinclair/typebox";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 interface TelegramConfig {
 	botToken?: string;
@@ -149,7 +149,7 @@ interface DownloadedTelegramFile {
 
 interface PendingTelegramTurn {
 	chatId: number;
-	replyToMessageId: number;
+	replyToMessageId?: number; // none for a turn that did not come from Telegram
 	queuedAttachments: QueuedAttachment[];
 	content: Array<TextContent | ImageContent>;
 	historyText: string;
@@ -192,10 +192,6 @@ Telegram bridge extension is active.
 - [telegram] messages may include local temp file paths for Telegram attachments. Read those files as needed.
 - If a [telegram] user asked for a file or generated artifact, use the telegram_attach tool with the local file path so the extension can send it with your next final reply.
 - Do not assume mentioning a local file path in plain text will send it to Telegram. Use telegram_attach.`;
-
-function isTelegramPrompt(prompt: string): boolean {
-	return prompt.trimStart().startsWith(TELEGRAM_PREFIX);
-}
 
 function sanitizeFileName(name: string): string {
 	return name.replace(/[^a-zA-Z0-9._-]+/g, "_");
@@ -530,7 +526,7 @@ export default function (pi: ExtensionAPI) {
 		return state.messageId !== undefined;
 	}
 
-	async function sendTextReply(chatId: number, _replyToMessageId: number, text: string): Promise<number | undefined> {
+	async function sendTextReply(chatId: number, _replyToMessageId: number | undefined, text: string): Promise<number | undefined> {
 		const chunks = chunkParagraphs(text);
 		let lastMessageId: number | undefined;
 		for (const chunk of chunks) {
@@ -1094,19 +1090,22 @@ export default function (pi: ExtensionAPI) {
 		await stopPolling();
 	});
 
+	// Constant whatever starts the turn, so the prompt cache holds; the origin travels in the message prefix.
 	pi.on("before_agent_start", async (event) => {
-		const suffix = event.messageType === "user" && isTelegramPrompt(event.prompt)
-			? `${SYSTEM_PROMPT_SUFFIX}\n- The current user message came from Telegram.`
-			: SYSTEM_PROMPT_SUFFIX;
 		return {
-			systemPrompt: event.systemPrompt + suffix,
+			systemPrompt: event.systemPrompt + SYSTEM_PROMPT_SUFFIX,
 		};
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
 		currentAbort = () => ctx.abort();
-		if (!activeTelegramTurn && queuedTelegramTurns.length > 0) {
-			const nextTurn = queuedTelegramTurns.shift();
+		if (!activeTelegramTurn) {
+			// A turn not started from Telegram (a sub-agent waking pi up) still answers the paired chat while connected.
+			const nextTurn =
+				queuedTelegramTurns.shift() ??
+				(pollingPromise && config.allowedUserId !== undefined
+					? { chatId: config.allowedUserId, queuedAttachments: [], content: [], historyText: "" }
+					: undefined);
 			if (nextTurn) {
 				activeTelegramTurn = { ...nextTurn };
 				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
@@ -1133,15 +1132,7 @@ export default function (pi: ExtensionAPI) {
 		schedulePreviewFlush(activeTelegramTurn.chatId);
 	});
 
-	pi.on("agent_end", async (event, ctx) => {
-		const turn = activeTelegramTurn;
-		currentAbort = undefined;
-		stopTypingLoop();
-		activeTelegramTurn = undefined;
-		updateStatus(ctx);
-		if (!turn) return;
-
-		const assistant = extractAssistantText(event.messages);
+	async function sendFinalReply(turn: ActiveTelegramTurn, assistant: ReturnType<typeof extractAssistantText>): Promise<void> {
 		if (assistant.stopReason === "aborted") {
 			await clearPreview(turn.chatId);
 			return;
@@ -1172,8 +1163,20 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		await sendQueuedAttachments(turn);
+	}
 
-		if (queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
+	pi.on("agent_end", async (event, ctx) => {
+		const turn = activeTelegramTurn;
+		currentAbort = undefined;
+		stopTypingLoop();
+		activeTelegramTurn = undefined;
+		updateStatus(ctx);
+
+		const assistant = extractAssistantText(event.messages);
+		if (turn) await sendFinalReply(turn, assistant);
+
+		// Any turn hands the queue on, Telegram or not; an aborted one leaves it to the next message as history.
+		if (assistant.stopReason !== "aborted" && queuedTelegramTurns.length > 0 && !preserveQueuedTurnsAsHistory) {
 			const nextTurn = queuedTelegramTurns[0];
 			startTypingLoop(ctx, nextTurn.chatId);
 			updateStatus(ctx);
