@@ -14,6 +14,7 @@ interface TelegramConfig {
 	botId?: number;
 	allowedUserId?: number;
 	lastUpdateId?: number;
+	replyMode?: "voice" | "text"; // set by /voix and /texte; text when absent
 }
 
 interface TelegramApiResponse<T> {
@@ -84,20 +85,28 @@ interface TelegramFileInfo {
 	fileName: string;
 	mimeType?: string;
 	isImage: boolean;
-	isAudio?: boolean;
+	audioMessageId?: number; // voice and audio: the message to transcribe, echoed in reply to it
 }
 
 // Transcriber found on PATH: takes an audio file, prints the transcript on stdout.
-// The host supplies it (with its model and language); absent, voice notes stay paths.
+// The host supplies it (with its model and language); absent or failing, the note starts no turn.
 const TRANSCRIBE_COMMAND = "telegram-transcribe";
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+// Synthesizer found on PATH: reads the text to say on stdin, writes an OGG/Opus voice note to the path
+// given as its only argument, exits non-zero on failure with the reason as the last stderr line.
+const SYNTHESIZE_COMMAND = "telegram-synthesize";
+const SYNTHESIZE_TIMEOUT_MS = 120_000;
+
+function commandError(command: string, error: Error, stderr: string): Error {
+	if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Error(`${command} not found on PATH`);
+	return new Error(stderr.trim().split("\n").pop() || error.message);
+}
 
 function transcribe(path: string): Promise<string> {
 	return new Promise((resolve, reject) => {
 		execFile(TRANSCRIBE_COMMAND, [path], { timeout: TRANSCRIBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
 			if (error) {
-				const detail = (error as NodeJS.ErrnoException).code === "ENOENT" ? `${TRANSCRIBE_COMMAND} not found on PATH` : (String(stderr).trim().split("\n").pop() || error.message);
-				reject(new Error(detail));
+				reject(commandError(TRANSCRIBE_COMMAND, error, String(stderr)));
 				return;
 			}
 			const text = String(stdout).replace(/\s+/g, " ").trim();
@@ -105,6 +114,28 @@ function transcribe(path: string): Promise<string> {
 			else resolve(text);
 		});
 	});
+}
+
+function synthesize(text: string, outputPath: string): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = execFile(SYNTHESIZE_COMMAND, [outputPath], { timeout: SYNTHESIZE_TIMEOUT_MS }, (error, _stdout, stderr) => {
+			if (error) reject(commandError(SYNTHESIZE_COMMAND, error, String(stderr)));
+			else resolve();
+		});
+		child.stdin?.on("error", () => {}); // a missing or early-exiting command: the callback above reports it
+		child.stdin?.end(text);
+	});
+}
+
+// What the synthesizer reads aloud: the Markdown the model may still write, without its marks.
+function plainSpeech(markdown: string): string {
+	return markdown
+		.replace(/```[\s\S]*?```/g, "")
+		.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+		.replace(/^\s*(#{1,6}\s+|>\s?|[-*+]\s+)/gm, "")
+		.replace(/[*_`~]/g, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
 }
 
 interface TelegramMessage {
@@ -179,7 +210,13 @@ interface TelegramMediaGroupState {
 const CONFIG_PATH = join(homedir(), ".pi", "agent", "telegram.json");
 const TEMP_DIR = join(homedir(), ".pi", "agent", "tmp", "telegram");
 const TELEGRAM_PREFIX = "[telegram]";
+// In voice mode the reply's spoken part comes first; what follows this marker is sent as text, not read aloud.
+const VOICE_MARKER = "[à lire]";
+// The only place the model learns the voice-mode form and its marker.
+const VOICE_PREFIX = `[réponse vocale : ta réponse sera lue à voix haute. Écris d'abord ce qui se dit, en phrases simples, sans mise en forme. S'il y a des choses à lire plutôt qu'à entendre (liens, code, listes longues), mets-les après une ligne contenant seulement ${VOICE_MARKER} : elles partent en message écrit et ne sont pas lues.]`;
 const MAX_MESSAGE_LENGTH = 4096;
+// sendVoice caption: "0-1024 characters after entities parsing" (core.telegram.org/bots/api#sendvoice, checked 2026-12-01).
+const MAX_CAPTION_LENGTH = 1024;
 const MAX_ATTACHMENTS_PER_TURN = 10;
 const PREVIEW_THROTTLE_MS = 750;
 const TELEGRAM_DRAFT_ID_MAX = 2_147_483_647;
@@ -618,7 +655,7 @@ export default function (pi: ExtensionAPI) {
 					fileName,
 					mimeType: message.audio.mime_type,
 					isImage: false,
-					isAudio: true,
+					audioMessageId: message.message_id,
 				});
 			}
 			if (message.voice) {
@@ -627,7 +664,7 @@ export default function (pi: ExtensionAPI) {
 					fileName: `voice-${message.message_id}${guessExtensionFromMime(message.voice.mime_type, ".ogg")}`,
 					mimeType: message.voice.mime_type,
 					isImage: false,
-					isAudio: true,
+					audioMessageId: message.message_id,
 				});
 			}
 			if (message.animation) {
@@ -656,12 +693,17 @@ export default function (pi: ExtensionAPI) {
 		for (const file of collectTelegramFileInfos(messages)) {
 			const path = await downloadTelegramFile(file.file_id, file.fileName);
 			const entry: DownloadedTelegramFile = { path, fileName: file.fileName, isImage: file.isImage, mimeType: file.mimeType };
-			if (file.isAudio) {
+			if (file.audioMessageId !== undefined) {
 				// Async child process: pi stays responsive; the poll loop awaits it like the download, keeping turn order.
 				try {
 					entry.transcript = await transcribe(path);
 				} catch (error) {
 					entry.transcriptError = error instanceof Error ? error.message : String(error);
+				}
+				// Echoed in reply to the note so the conversation reads without listening; no model call.
+				const echo = entry.transcript ?? `Note vocale non transcrite : ${entry.transcriptError}`;
+				for (const chunk of chunkParagraphs(echo)) {
+					await callTelegram("sendMessage", { chat_id: messages[0].chat.id, text: chunk, reply_parameters: { message_id: file.audioMessageId } });
 				}
 			}
 			downloaded.push(entry);
@@ -705,12 +747,11 @@ export default function (pi: ExtensionAPI) {
 		pollingPromise = undefined;
 	}
 
-	// One line per voice/audio file: its transcript, or the reason there is none.
+	// One line per transcribed voice/audio file (a failed one starts no turn).
 	function transcriptLines(files: DownloadedTelegramFile[]): string {
 		return files
 			.map((file) => {
 				if (file.transcript) return `[vocal transcrit] ${file.transcript}`;
-				if (file.transcriptError) return `[vocal non transcrit: ${file.transcriptError}] ${file.path}`;
 				return "";
 			})
 			.filter((line) => line.length > 0)
@@ -731,14 +772,14 @@ export default function (pi: ExtensionAPI) {
 
 	async function createTelegramTurn(
 		messages: TelegramMessage[],
+		files: DownloadedTelegramFile[],
 		historyTurns: PendingTelegramTurn[] = [],
 	): Promise<PendingTelegramTurn> {
 		const firstMessage = messages[0];
 		if (!firstMessage) throw new Error("Missing Telegram message for turn creation");
 		const rawText = messages.map((message) => (message.text || message.caption || "").trim()).filter(Boolean).join("\n\n");
-		const files = await buildTelegramFiles(messages);
 		const content: Array<TextContent | ImageContent> = [];
-		let prompt = `${TELEGRAM_PREFIX}`;
+		let prompt = config.replyMode === "voice" ? `${TELEGRAM_PREFIX} ${VOICE_PREFIX}` : TELEGRAM_PREFIX;
 
 		if (historyTurns.length > 0) {
 			prompt += `\n\nEarlier Telegram messages arrived after an aborted turn. Treat them as prior user messages, in order:`;
@@ -869,11 +910,19 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		if (lower === "/voix" || lower === "/texte") {
+			config.replyMode = lower === "/voix" ? "voice" : "text";
+			await writeConfig(config);
+			const confirmation = config.replyMode === "voice" ? "Mode voix : je réponds par des notes vocales." : "Mode texte : je réponds par écrit.";
+			await sendTextReply(firstMessage.chat.id, firstMessage.message_id, confirmation);
+			return;
+		}
+
 		if (lower === "/help" || lower === "/start") {
 			await sendTextReply(
 				firstMessage.chat.id,
 				firstMessage.message_id,
-				`Send me a message and I will forward it to pi. Commands: /status, /compact, stop.`,
+				`Send me a message and I will forward it to pi. Commands: /status, /compact, /voix, /texte, stop.`,
 			);
 			if (config.allowedUserId === undefined && firstMessage.from) {
 				config.allowedUserId = firstMessage.from.id;
@@ -883,9 +932,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		const files = await buildTelegramFiles(messages);
+		if (files.some((file) => file.transcriptError !== undefined)) return; // already reported in the conversation
 		const historyTurns = preserveQueuedTurnsAsHistory ? queuedTelegramTurns.splice(0) : [];
 		preserveQueuedTurnsAsHistory = false;
-		const turn = await createTelegramTurn(messages, historyTurns);
+		const turn = await createTelegramTurn(messages, files, historyTurns);
 		queuedTelegramTurns.push(turn);
 		if (ctx.isIdle()) {
 			startTypingLoop(ctx, turn.chatId);
@@ -1132,6 +1183,29 @@ export default function (pi: ExtensionAPI) {
 		schedulePreviewFlush(activeTelegramTurn.chatId);
 	});
 
+	// Spoken part as a voice note captioned with its text; the part after VOICE_MARKER follows as text, unread.
+	async function sendVoiceReply(turn: ActiveTelegramTurn, text: string): Promise<void> {
+		const markerAt = text.indexOf(VOICE_MARKER);
+		const said = markerAt === -1 ? text : text.slice(0, markerAt);
+		const toRead = markerAt === -1 ? "" : text.slice(markerAt + VOICE_MARKER.length).trim();
+		const spoken = plainSpeech(said);
+		if (spoken) {
+			const captioned = spoken.length <= MAX_CAPTION_LENGTH;
+			try {
+				await mkdir(TEMP_DIR, { recursive: true });
+				const voicePath = join(TEMP_DIR, `${Date.now()}-reply.ogg`);
+				await synthesize(spoken, voicePath);
+				await callTelegramMultipart<TelegramSentMessage>("sendVoice", { chat_id: String(turn.chatId), ...(captioned ? { caption: spoken } : {}) }, "voice", voicePath, "reply.ogg");
+				if (!captioned) await sendTextReply(turn.chatId, turn.replyToMessageId, spoken);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				await sendTextReply(turn.chatId, turn.replyToMessageId, `⚠️ Synthèse vocale indisponible (${reason}) : réponse en texte.`);
+				await sendTextReply(turn.chatId, turn.replyToMessageId, said.trim());
+			}
+		}
+		if (toRead) await sendTextReply(turn.chatId, turn.replyToMessageId, toRead);
+	}
+
 	async function sendFinalReply(turn: ActiveTelegramTurn, assistant: ReturnType<typeof extractAssistantText>): Promise<void> {
 		if (assistant.stopReason === "aborted") {
 			await clearPreview(turn.chatId);
@@ -1148,7 +1222,10 @@ export default function (pi: ExtensionAPI) {
 			previewState.pendingText = finalText ?? previewState.pendingText;
 		}
 
-		if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
+		if (finalText && config.replyMode === "voice") {
+			await clearPreview(turn.chatId);
+			await sendVoiceReply(turn, finalText);
+		} else if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
 			const finalized = await finalizePreview(turn.chatId);
 			if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
 				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");

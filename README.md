@@ -91,6 +91,16 @@ The extension:
 - includes local file paths in the prompt
 - forwards inbound images as image inputs to pi
 
+### Send voice notes
+
+Voice and audio messages are transcribed by a `telegram-transcribe` command found on `PATH` (it takes the audio file path and prints the text). The transcript is sent back in reply to the note before pi sees it. If transcription fails, the bot says so and no turn starts.
+
+### Voice replies
+
+`/voix` switches replies to voice notes, `/texte` back to text (the default). The mode is saved in `telegram.json`.
+
+In voice mode, each Telegram message tells pi its reply will be read aloud, and that what should be read rather than heard (links, code, long lists) goes after a line `[à lire]`. The part before the marker is synthesized by a `telegram-synthesize` command found on `PATH` (text on stdin, output path as its only argument, OGG/Opus out, non-zero exit with the reason as the last stderr line) and sent as a voice note captioned with its text; over Telegram's 1024-character caption limit the text follows as a message instead. The part after the marker and any `telegram_attach` files follow as messages. If synthesis is missing or fails, the reply is sent as text with a warning.
+
 ### Ask for files back
 
 If you ask pi for a file or generated artifact, pi should call the `telegram_attach` tool. The extension then sends those files with the next Telegram reply.

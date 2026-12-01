@@ -17,6 +17,18 @@ const { default: telegramBridge } = await import("./index.ts");
 
 const LAURENT = 42; // allowed user; a private chat id equals the user id
 const CONFIG = join(HOME, ".pi", "agent", "telegram.json");
+// Order of what the bridge did: Telegram methods called, and "pi" for each message handed to pi.
+const timeline: string[] = [];
+// Calls that leave nothing in the conversation: drafts, typing, file lookups.
+const TRANSIENT = ["sendMessageDraft", "sendChatAction", "getFile"];
+
+// A fake host command on PATH, written in JavaScript so it needs nothing else on PATH.
+function command(t: TestContext, name: string, body: string): void {
+	const path = join(BIN, name);
+	writeFileSync(path, `#!${process.execPath}\n${body}\n`);
+	chmodSync(path, 0o755);
+	t.after(() => rmSync(path, { force: true }));
+}
 
 interface Call {
 	method: string;
@@ -55,14 +67,15 @@ function fakeTelegram() {
 		}
 		if (method === "deleteWebhook") return reply(true);
 		calls.push({ method, body, file });
+		if (!TRANSIENT.includes(method)) timeline.push(method);
 		if (method === "getFile") return reply({ file_path: "voice/file_1.oga" });
 		return reply({ message_id: nextMessageId++ });
 	}) as typeof fetch;
 	let updateId = 0;
 	return {
 		calls,
-		// Calls that leave something in the conversation (drafts and typing are transient).
-		sent: () => calls.filter((call) => !["sendMessageDraft", "sendChatAction", "getFile"].includes(call.method)),
+		// Calls that leave something in the conversation.
+		sent: () => calls.filter((call) => !TRANSIENT.includes(call.method)),
 		texts: () => calls.filter((call) => call.method === "sendMessage").map((call) => call.body.text),
 		// Laurent sends a private message; resolves once the bridge has handled it and polls again.
 		async receive(fields: Record<string, unknown>): Promise<number> {
@@ -92,8 +105,10 @@ function fakePi() {
 		on: (name: string, handler: (event: any, ctx: ExtensionContext) => any) => handlers.set(name, handler),
 		registerCommand: (name: string, command: any) => commands.set(name, command),
 		registerTool: (tool: any) => tools.set(tool.name, tool),
-		sendUserMessage: (content: string | Array<{ type: string; text?: string }>) =>
-			prompts.push(typeof content === "string" ? content : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")),
+		sendUserMessage: (content: string | Array<{ type: string; text?: string }>) => {
+			prompts.push(typeof content === "string" ? content : content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n"));
+			timeline.push("pi");
+		},
 	} as unknown as ExtensionAPI);
 	const emit = (name: string, event: Record<string, unknown> = {}) => handlers.get(name)?.({ type: name, ...event }, ctx);
 	return {
@@ -124,6 +139,7 @@ const userTurn = (prompt: string) => ({ messageType: "user", prompt });
 const customTurn = (text: string) => ({ messageType: "custom", message: { role: "custom", customType: "subagent", content: text, display: true, timestamp: 0 } });
 
 async function bridge(t: TestContext, config: Record<string, unknown> = {}, connect = true) {
+	timeline.length = 0;
 	mkdirSync(join(HOME, ".pi", "agent"), { recursive: true });
 	writeFileSync(CONFIG, JSON.stringify({ botToken: "123:TEST", allowedUserId: LAURENT, lastUpdateId: 0, ...config }));
 	const telegram = fakeTelegram();
@@ -187,4 +203,106 @@ test("a session whose bridge is not connected sends nothing to Telegram", async 
 	await pi.reply("réponse au terminal");
 	pi.settle();
 	assert.deepEqual(telegram.sent(), []);
+});
+
+const voiceNote = { voice: { file_id: "voice-1", mime_type: "audio/ogg" } };
+
+test("a voice note's transcript is echoed in reply to it, before the turn and without the model", async (t) => {
+	command(t, "telegram-transcribe", `process.stdout.write("Rappelle-moi d'appeler le garage.\\n");`);
+	const { telegram, pi } = await bridge(t);
+	const note = await telegram.receive(voiceNote);
+	assert.deepEqual(
+		telegram.sent().map((call) => [call.method, call.body.text, call.body.reply_parameters]),
+		[["sendMessage", "Rappelle-moi d'appeler le garage.", { message_id: note }]],
+	);
+	assert.deepEqual(timeline, ["sendMessage", "pi"]);
+	assert.match(pi.prompts[0], /^\[telegram\]\n\[vocal transcrit\] Rappelle-moi d'appeler le garage\./);
+});
+
+test("a voice note that cannot be transcribed is reported in the conversation and starts no turn", async (t) => {
+	command(t, "telegram-transcribe", `process.stderr.write("modèle introuvable\\n"); process.exit(1);`);
+	const { telegram, pi } = await bridge(t);
+	const note = await telegram.receive(voiceNote);
+	assert.deepEqual(
+		telegram.sent().map((call) => [call.method, call.body.text, call.body.reply_parameters]),
+		[["sendMessage", "Note vocale non transcrite : modèle introuvable", { message_id: note }]],
+	);
+	assert.deepEqual(pi.prompts, []);
+});
+
+test("/voix and /texte switch the reply mode without a turn, confirm it, and survive a restart; text is the default", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await telegram.receive({ text: "bonjour" });
+	assert.deepEqual(pi.prompts, ["[telegram] bonjour"]);
+	pi.prompts.length = 0;
+
+	await telegram.receive({ text: "/voix" });
+	assert.deepEqual(pi.prompts, []);
+	assert.equal(telegram.texts().at(-1), "Mode voix : je réponds par des notes vocales.");
+	await pi.emit("session_shutdown");
+
+	const restarted = await bridge(t, JSON.parse(readFileSync(CONFIG, "utf8")));
+	await restarted.telegram.receive({ text: "bonjour" });
+	assert.match(restarted.pi.prompts[0], /^\[telegram\] .*lue à voix haute.*\[à lire\].* bonjour$/s);
+
+	await restarted.telegram.receive({ text: "/texte" });
+	assert.equal(restarted.telegram.texts().at(-1), "Mode texte : je réponds par écrit.");
+	await restarted.telegram.receive({ text: "bonjour" });
+	assert.deepEqual(restarted.pi.prompts, [restarted.pi.prompts[0], "[telegram] bonjour"]);
+});
+
+// Writes what it was asked to say as the "audio", so a test can read back what was spoken.
+const SYNTHESIZE = `const fs = require("node:fs"); fs.writeFileSync(process.argv[2], fs.readFileSync(0));`;
+const outgoing = (telegram: ReturnType<typeof fakeTelegram>) =>
+	telegram.sent().map((call) => [call.method, call.body.caption ?? call.body.text, call.file]);
+
+async function voiceReply(t: TestContext, reply: string, attach?: string) {
+	const { telegram, pi } = await bridge(t, { replyMode: "voice" });
+	await telegram.receive({ text: "une question" });
+	await pi.start(userTurn(pi.prompts[0]));
+	if (attach) await pi.tools.get("telegram_attach")!.execute("call-1", { paths: [attach] });
+	await pi.reply(reply);
+	pi.settle();
+	return telegram;
+}
+
+test("in voice mode the reply is a voice note of its spoken text, with that text as caption", async (t) => {
+	command(t, "telegram-synthesize", SYNTHESIZE);
+	const telegram = await voiceReply(t, "Il est **midi** et le `garage` rappelle demain.");
+	const spoken = "Il est midi et le garage rappelle demain.";
+	assert.deepEqual(outgoing(telegram), [["sendVoice", spoken, spoken]]);
+});
+
+test("a spoken text over the 1024-character caption limit goes without caption, then follows as a text message", async (t) => {
+	command(t, "telegram-synthesize", SYNTHESIZE);
+	const fits = "a".repeat(1024);
+	assert.deepEqual(outgoing(await voiceReply(t, fits)), [["sendVoice", fits, fits]]);
+	const tooLong = "a".repeat(1025);
+	assert.deepEqual(outgoing(await voiceReply(t, tooLong)), [["sendVoice", undefined, tooLong], ["sendMessage", tooLong, undefined]]);
+});
+
+test("in voice mode the part after the marker and the files follow the voice note as written messages", async (t) => {
+	command(t, "telegram-synthesize", SYNTHESIZE);
+	const plan = join(HOME, "plan.md");
+	writeFileSync(plan, "# Plan");
+	const telegram = await voiceReply(t, "J'ai trouvé la page du garage.\n[à lire]\nhttps://garage.example/rdv", plan);
+	assert.deepEqual(outgoing(telegram), [
+		["sendVoice", "J'ai trouvé la page du garage.", "J'ai trouvé la page du garage."],
+		["sendMessage", "https://garage.example/rdv", undefined],
+		["sendDocument", undefined, "# Plan"],
+	]);
+});
+
+test("when synthesis fails or is missing, the reply goes as text with a warning", async (t) => {
+	const reply = "Il est **midi**.\n[à lire]\nhttps://horloge.example";
+	assert.deepEqual(outgoing(await voiceReply(t, reply)), [
+		["sendMessage", "⚠️ Synthèse vocale indisponible (telegram-synthesize not found on PATH) : réponse en texte.", undefined],
+		["sendMessage", "Il est **midi**.", undefined],
+		["sendMessage", "https://horloge.example", undefined],
+	]);
+	command(t, "telegram-synthesize", `process.stderr.write("chargement…\\npiper ne répond pas\\n"); process.exit(1);`);
+	assert.deepEqual(outgoing(await voiceReply(t, reply)).slice(0, 2), [
+		["sendMessage", "⚠️ Synthèse vocale indisponible (piper ne répond pas) : réponse en texte.", undefined],
+		["sendMessage", "Il est **midi**.", undefined],
+	]);
 });
