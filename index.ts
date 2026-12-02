@@ -1180,6 +1180,16 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 	});
 
+	// While a compaction runs ctx.isIdle() is false, so received messages wait in the queue (pi would refuse
+	// them: "Cannot submit a prompt while compaction is in progress"). Hand them on once it is over.
+	// The timer: pi emits session_compact before clearing its compaction state, in the same tick.
+	const resumeAfterCompaction = (_event: unknown, ctx: ExtensionContext) => {
+		setTimeout(() => {
+			if (ctx.isIdle()) sendNextTurn(ctx);
+		}, 0);
+	};
+	pi.on("session_compact", resumeAfterCompaction);
+	pi.on("session_compact_failed", resumeAfterCompaction);
 	pi.on("session_shutdown", async (_event, _ctx) => {
 		queuedTelegramTurns = [];
 		for (const state of mediaGroups.values()) {

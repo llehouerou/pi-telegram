@@ -114,9 +114,16 @@ function fakePi() {
 	const tools = new Map<string, { execute: (id: string, params: any) => Promise<unknown> }>();
 	const prompts: string[] = []; // what the bridge handed to pi through sendUserMessage
 	let busy = false;
+	let compacting = false; // pi's isIdle() is false while a compaction runs
+	let compaction: { onComplete?: () => void; onError?: (error: Error) => void } | undefined;
 	const ctx = {
 		hasUI: true,
-		isIdle: () => !busy,
+		isIdle: () => !busy && !compacting,
+		// Like pi: nothing happens yet; the test ends the compaction with finishCompaction().
+		compact: (options: { onComplete?: () => void; onError?: (error: Error) => void }) => {
+			compacting = true;
+			compaction = options;
+		},
 		abort: () => {},
 		ui: { setStatus: () => {}, notify: () => {}, theme: { fg: (_color: string, text: string) => text } },
 	} as unknown as ExtensionContext;
@@ -161,6 +168,20 @@ function fakePi() {
 			if (busy) await emit("agent_end", { messages: [{ role: "assistant", content: [], stopReason: "aborted" }] });
 			busy = false;
 			await emit("session_shutdown");
+		},
+		// pi 1.6.1 AgentSession.compact(): on success session_compact while still compacting, then idle;
+		// on failure idle first, then session_compact_failed. The ctx.compact callback comes last.
+		async finishCompaction(ok: boolean) {
+			if (ok) {
+				await emit("session_compact", { reason: "manual" });
+				compacting = false;
+				compaction?.onComplete?.();
+			} else {
+				compacting = false;
+				await emit("session_compact_failed", { reason: "manual" });
+				compaction?.onError?.(new Error("boom"));
+			}
+			await new Promise((resolve) => setTimeout(resolve, 5));
 		},
 		settle() {
 			busy = false;
@@ -497,3 +518,20 @@ test("a [relève] prompt drained into a running Telegram turn: Laurent gets his 
 	await pi.stop();
 	assert.deepEqual((await restart(t, telegram)).prompts, []); // Laurent's message is done with
 });
+
+// pi refuses a prompt while a manual compaction runs (agent-session.js prompt(): "Cannot submit a prompt
+// while compaction is in progress"); the bridge must hold Laurent's messages and hand them on after it.
+for (const ok of [true, false]) {
+	test(`messages received during /compact are handed to pi once the compaction ${ok ? "ends" : "fails"}, in order`, async (t) => {
+		const { telegram, pi } = await bridge(t);
+		await telegram.receive({ text: "/compact" });
+		await telegram.receive({ text: "un" });
+		await telegram.receive({ text: "deux" });
+		assert.deepEqual(pi.prompts, []);
+		await pi.finishCompaction(ok);
+		assert.deepEqual(pi.prompts, ["[telegram] un"]);
+		await pi.start(userTurn(pi.prompts[0]));
+		await pi.reply("réponse un");
+		assert.deepEqual(pi.prompts, ["[telegram] un", "[telegram] deux"]);
+	});
+}
