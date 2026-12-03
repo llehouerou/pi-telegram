@@ -186,6 +186,7 @@ interface PendingTelegramTurn {
 	historyText: string;
 	messageIds: number[]; // the Telegram messages it answers, finished in the journal when it ends
 	sent?: boolean; // handed to pi; it becomes the active turn at agent_start
+	deferred?: boolean; // a routine's part: nothing shows until its answer, which may be SILENCE_MARK
 }
 
 type ActiveTelegramTurn = PendingTelegramTurn;
@@ -214,6 +215,18 @@ const TEMP_DIR = join(homedir(), ".pi", "agent", "tmp", "telegram");
 const TELEGRAM_PREFIX = "[telegram]";
 // A turn whose prompt starts with this (the nightly handover) is not relayed: no reply, preview or typing.
 const SILENT_PREFIX = "[relève]";
+// A part started by a routine's prompt shows nothing while it runs; its answer goes out at the end, unless
+// it is exactly SILENCE_MARK (blanks aside).
+const ROUTINE_PREFIX = "[routine]";
+const SILENCE_MARK = "[rien à dire]";
+
+type PartMode = "relay" | "deferred" | "silent";
+
+function modeOf(prompt: string): PartMode {
+	if (prompt.startsWith(SILENT_PREFIX)) return "silent";
+	if (prompt.startsWith(ROUTINE_PREFIX)) return "deferred";
+	return "relay";
+}
 // In voice mode the reply's spoken part comes first; what follows this marker is sent as text, not read aloud.
 const VOICE_MARKER = "[à lire]";
 // The only place the model learns the voice-mode form and its marker.
@@ -372,7 +385,9 @@ export default function (pi: ExtensionAPI) {
 	let activeTelegramTurn: ActiveTelegramTurn | undefined;
 	let typingInterval: ReturnType<typeof setInterval> | undefined;
 	let typingInFlight: Promise<void> | undefined;
-	let silentRun = false; // the current run was started by a SILENT_PREFIX prompt
+	let part: { answered: boolean } | undefined; // the current part of the run, until the next message or agent_end
+	let partText: string | undefined; // the part's last assistant text: its answer
+	let lastMode: PartMode = "relay"; // a run with no new message (a retry) goes on in the last part's mode
 	let currentAbort: (() => void) | undefined;
 	let preserveQueuedTurnsAsHistory = false;
 	let setupInProgress = false;
@@ -1205,45 +1220,65 @@ export default function (pi: ExtensionAPI) {
 
 	// Constant whatever starts the turn, so the prompt cache holds; the origin travels in the message prefix.
 	pi.on("before_agent_start", async (event) => {
-		silentRun = event.messageType === "user" && event.prompt.startsWith(SILENT_PREFIX);
 		return {
 			systemPrompt: event.systemPrompt + SYSTEM_PROMPT_SUFFIX,
 		};
 	});
 
+	// A run is cut in parts by the messages pi hands the model (the one that starts it, and each one it
+	// drains during it). Each part answers the paired chat in the mode its message calls for.
+	function openPart(ctx: ExtensionContext, mode: PartMode, turn?: ActiveTelegramTurn): void {
+		lastMode = mode;
+		part = { answered: false };
+		partText = undefined;
+		if (mode === "silent") return;
+		const target =
+			turn ??
+			(pollingPromise && config.allowedUserId !== undefined
+				? { chatId: config.allowedUserId, queuedAttachments: [], content: [], historyText: "", messageIds: [] }
+				: undefined);
+		if (!target) return;
+		activeTelegramTurn = { ...target, deferred: mode === "deferred" };
+		if (mode === "deferred") return; // nothing shows until the answer is known
+		previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
+		startTypingLoop(ctx);
+	}
+
+	async function closePart(): Promise<void> {
+		const turn = activeTelegramTurn;
+		activeTelegramTurn = undefined;
+		part = undefined;
+		if (!turn) return;
+		await stopTypingLoop();
+		await sendFinalReply(turn, { text: partText });
+		await finishMessages(turn.messageIds);
+	}
+
+	const sentTelegramTurn = (): ActiveTelegramTurn | undefined => (queuedTelegramTurns[0]?.sent ? queuedTelegramTurns.shift() : undefined);
+
 	pi.on("agent_start", async (_event, ctx) => {
 		currentAbort = () => ctx.abort();
-		if (!activeTelegramTurn) {
-			// A turn not started from Telegram (a sub-agent waking pi up) still answers the paired chat while connected.
-			const nextTurn =
-				(queuedTelegramTurns[0]?.sent ? queuedTelegramTurns.shift() : undefined) ??
-				(!silentRun && pollingPromise && config.allowedUserId !== undefined
-					? { chatId: config.allowedUserId, queuedAttachments: [], content: [], historyText: "", messageIds: [] }
-					: undefined);
-			if (nextTurn) {
-				activeTelegramTurn = { ...nextTurn };
-				previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
-				startTypingLoop(ctx);
-			}
-		}
+		// Laurent's message handed on by the bridge: typing shows at once, he is waiting.
+		const turn = activeTelegramTurn ? undefined : sentTelegramTurn();
+		if (turn) openPart(ctx, "relay", turn);
 		updateStatus(ctx);
 	});
 
-	pi.on("message_start", async (event, _ctx) => {
-		// pi drains a SILENT_PREFIX prompt queued during a run into that run (no new before_agent_start):
-		// what came before answers the turn, what follows stays silent.
+	pi.on("message_start", async (event, ctx) => {
 		const role = (event.message as unknown as { role?: string }).role;
-		if (role === "user" && getMessageText(event.message).startsWith(SILENT_PREFIX)) {
-			silentRun = true;
-			const turn = activeTelegramTurn;
-			if (!turn) return;
-			activeTelegramTurn = undefined;
-			await stopTypingLoop();
-			await sendFinalReply(turn, { text: previewState?.pendingText.trim() || undefined });
-			await finishMessages(turn.messageIds);
+		if (role === "user" || role === "custom") {
+			// The first message of a part decides its mode (a sub-agent wake is relayed); messages pi adds
+			// before the model answers (other extensions' context) do not. pi drains follow-ups one at a time.
+			if (part && !part.answered) return;
+			const mode = role === "user" ? modeOf(getMessageText(event.message)) : "relay";
+			if (part) await closePart();
+			openPart(ctx, mode, mode === "relay" ? sentTelegramTurn() : undefined);
 			return;
 		}
-		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
+		if (!isAssistantMessage(event.message)) return;
+		if (!part) openPart(ctx, lastMode); // a run with no new message (a retry) goes on as the last one
+		part!.answered = true;
+		if (!activeTelegramTurn || activeTelegramTurn.deferred) return;
 		if (previewState && (previewState.pendingText.trim().length > 0 || previewState.lastSentText.trim().length > 0)) {
 			await finalizePreview(activeTelegramTurn.chatId);
 		}
@@ -1251,12 +1286,16 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("message_update", async (event, _ctx) => {
-		if (!activeTelegramTurn || !isAssistantMessage(event.message)) return;
+		if (!activeTelegramTurn || activeTelegramTurn.deferred || !isAssistantMessage(event.message)) return;
 		if (!previewState) {
 			previewState = { mode: draftSupport === "unsupported" ? "message" : "draft", pendingText: "", lastSentText: "" };
 		}
 		previewState.pendingText = getMessageText(event.message);
 		schedulePreviewFlush(activeTelegramTurn.chatId);
+	});
+
+	pi.on("message_end", async (event, _ctx) => {
+		if (isAssistantMessage(event.message)) partText = getMessageText(event.message) || undefined;
 	});
 
 	// Spoken part as a voice note captioned with its text; the part after VOICE_MARKER follows as text, unread.
@@ -1293,6 +1332,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 
+		// A routine with nothing to say answers exactly SILENCE_MARK: only its files, if any, go out.
+		if (turn.deferred && assistant.text?.trim() === SILENCE_MARK) {
+			await sendQueuedAttachments(turn);
+			return;
+		}
 		const finalText = assistant.text;
 		if (previewState) {
 			previewState.pendingText = finalText ?? previewState.pendingText;
@@ -1302,10 +1346,8 @@ export default function (pi: ExtensionAPI) {
 			clearPreview();
 			await sendVoiceReply(turn, finalText);
 		} else if (finalText && finalText.length <= MAX_MESSAGE_LENGTH) {
-			const finalized = await finalizePreview(turn.chatId);
-			if (!finalized && turn.queuedAttachments.length > 0 && !finalText) {
-				await sendTextReply(turn.chatId, turn.replyToMessageId, "Attached requested file(s).");
-			}
+			// No preview to finalize (a deferred part): send the text itself.
+			if (!(await finalizePreview(turn.chatId))) await sendTextReply(turn.chatId, turn.replyToMessageId, finalText);
 		} else {
 			clearPreview();
 			if (finalText) {
@@ -1320,7 +1362,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (event, ctx) => {
 		const turn = activeTelegramTurn;
-		silentRun = false;
+		part = undefined;
 		currentAbort = undefined;
 		await stopTypingLoop();
 		activeTelegramTurn = undefined;

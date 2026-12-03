@@ -141,6 +141,10 @@ While the bridge is connected and paired, the final reply of any other turn (a s
 
 A turn whose prompt starts with `[relève]` (the nightly handover) sends nothing: no reply, preview or typing. If pi drains such a prompt into a running turn, what came before it answers that turn and the rest stays silent.
 
+A turn whose prompt starts with `[routine]` is deferred: no typing or preview while it runs, then its answer goes out in the current voice or text mode, with its files. An answer that is exactly `[rien à dire]` (blanks aside) sends nothing but its files.
+
+The mode is decided by each message pi hands the model, not only the first: when pi drains a message into a running turn, the part before it is answered, and the part after it follows that message's mode (`[relève]` silent, `[routine]` deferred, anything else relayed).
+
 ## Streaming
 
 The extension streams assistant text previews back to Telegram while pi is generating.

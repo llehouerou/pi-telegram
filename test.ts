@@ -148,6 +148,13 @@ function fakePi() {
 			busy = true;
 			if (trigger) await emit("before_agent_start", { systemPrompt: "BASE", ...trigger });
 			await emit("agent_start");
+			if (trigger) await this.absorb(trigger);
+		},
+		// A message pi hands the model: the one that starts a run, or one it drains into the running one.
+		async absorb(trigger: Record<string, unknown>) {
+			const message = trigger.message ?? { role: "user", content: [{ type: "text", text: trigger.prompt }] };
+			await emit("message_start", { message });
+			await emit("message_end", { message });
 		},
 		// An assistant message streamed as pi does: message_start, message_update, message_end.
 		async say(text: string, stopReason = "stop") {
@@ -535,3 +542,88 @@ for (const ok of [true, false]) {
 		assert.deepEqual(pi.prompts, ["[telegram] un", "[telegram] deux"]);
 	});
 }
+
+const routine = (name: string) =>
+	`[routine] ${name}, prévue le 2026-12-03 à 08:00\nRegarde et dis-moi.\nSi tu n'as rien à dire à Laurent, réponds exactement \`[rien à dire]\` ; sinon ta réponse lui est envoyée telle quelle.`;
+const busySignals = (log: string[]) => log.filter((step) => step.startsWith("sendChatAction") || step.startsWith("sendMessageDraft"));
+
+for (const replyMode of ["text", "voice"]) {
+	test(`${replyMode} mode: a [routine] turn shows nothing while it runs, then its answer goes out`, async (t) => {
+		command(t, "telegram-synthesize", SYNTHESIZE);
+		const { telegram, pi } = await bridge(t, { replyMode });
+		await pi.start(userTurn(routine("meteo")));
+		await pi.say("Je regarde la météo.");
+		assert.deepEqual(telegram.log, []);
+		await pi.reply("Routine meteo : il va pleuvoir cet après-midi.");
+		pi.settle();
+		assert.deepEqual(busySignals(telegram.log), []);
+		assert.deepEqual(outgoing(telegram), [
+			replyMode === "voice"
+				? ["sendVoice", "Routine meteo : il va pleuvoir cet après-midi.", "Routine meteo : il va pleuvoir cet après-midi."]
+				: ["sendMessage", "Routine meteo : il va pleuvoir cet après-midi.", undefined],
+		]);
+	});
+}
+
+test("a routine answering exactly [rien à dire] sends nothing but its files; the mark among other words goes as is", async (t) => {
+	const plan = join(HOME, "releve-prix.csv");
+	writeFileSync(plan, "prix");
+	const { telegram, pi } = await bridge(t);
+	await pi.start(userTurn(routine("prix-velo")));
+	await pi.reply("  [rien à dire]\n");
+	await pi.start(userTurn(routine("prix-velo")));
+	await pi.tools.get("telegram_attach")!.execute("call-1", { paths: [plan] });
+	await pi.reply("[rien à dire]");
+	await pi.start(userTurn(routine("prix-velo")));
+	await pi.reply("Le prix a baissé, donc pas [rien à dire] cette fois.");
+	pi.settle();
+	assert.deepEqual(outgoing(telegram), [
+		["sendDocument", undefined, "prix"],
+		["sendMessage", "Le prix a baissé, donc pas [rien à dire] cette fois.", undefined],
+	]);
+	await pi.stop();
+	assert.deepEqual((await restart(t, telegram)).prompts, []);
+});
+
+test("a routine's API error is sent like any other turn's", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await pi.start(userTurn(routine("meteo")));
+	await pi.emit("agent_end", { messages: [{ role: "assistant", content: [], stopReason: "error", errorMessage: "overloaded" }] });
+	pi.settle();
+	assert.deepEqual(telegram.texts(), ["overloaded"]);
+});
+
+test("a routine drained into Laurent's turn: his answer goes out whole, then the routine's only if it has something to say", async (t) => {
+	for (const [answer, expected] of [
+		["[rien à dire]", ["Réponse à Laurent."]],
+		["Routine meteo : il pleut.", ["Réponse à Laurent.", "Routine meteo : il pleut."]],
+	] as const) {
+		const { telegram, pi } = await bridge(t);
+		await telegram.receive({ text: "question" });
+		await pi.start(userTurn(pi.prompts[0]));
+		await pi.say("Réponse à Laurent.");
+		await pi.absorb(userTurn(routine("meteo")));
+		await pi.reply(answer);
+		pi.settle();
+		assert.deepEqual(telegram.texts(), expected);
+		assertQuietAfterReply(telegram.log);
+		await pi.stop();
+		assert.deepEqual((await restart(t, telegram)).prompts, []); // Laurent's message is done with
+	}
+});
+
+test("a [home] answer drained into a silent routine is relayed; a [relève] drained into a routine stays silent", async (t) => {
+	const { telegram, pi } = await bridge(t);
+	await pi.start(userTurn(routine("lumieres")));
+	await pi.say("[rien à dire]");
+	assert.deepEqual(telegram.log, []);
+	await pi.absorb(userTurn("[home] La lumière du salon est allumée."));
+	await pi.say("La lumière du salon est restée allumée.");
+	await pi.absorb(userTurn(routine("meteo")));
+	await pi.say("Routine meteo : il pleut.");
+	await pi.absorb(userTurn(RELEVE));
+	await pi.reply("Note commitée.");
+	pi.settle();
+	assert.deepEqual(telegram.texts(), ["La lumière du salon est restée allumée.", "Routine meteo : il pleut."]);
+	assertQuietAfterReply(telegram.log);
+});
